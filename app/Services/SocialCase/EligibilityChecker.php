@@ -55,6 +55,12 @@ class EligibilityChecker
         ];
     }
 
+    /** Financial intakes use date_processed, falling back to created_at. */
+    public function financialEligibleAgainDate(Carbon $transactionDate): Carbon
+    {
+        return $transactionDate->copy()->addMonths(6)->startOfDay();
+    }
+
     public function hasRecentApprovedAssistance(Client $client): bool
     {
         return $this->check($client)['eligible'] === false;

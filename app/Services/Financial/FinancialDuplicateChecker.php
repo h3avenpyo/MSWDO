@@ -3,10 +3,198 @@
 namespace App\Services\Financial;
 
 use App\Models\SocialCase\BeneficiaryIntake;
+use App\Services\SocialCase\EligibilityChecker;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class FinancialDuplicateChecker
 {
+    /**
+     * Step 1 policy: representation requires review, never implies receipt of aid.
+     * The legacy entry point stays unchanged for other modules sharing this service.
+     */
+    public function checkStepOne(array $data, ?int $excludeId = null): array
+    {
+        $current = $excludeId ? BeneficiaryIntake::findOrFail($excludeId) : null;
+        $date = $current
+            ? ($current->date_processed ?? $current->created_at)->copy()->startOfDay()
+            : Carbon::today();
+        $beneficiary = $this->identity($data, 'beneficiary');
+        $hasRep = filter_var($data['has_representative'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $representative = $hasRep ? $this->identity($data, 'rep') : null;
+        $incoming = ['Beneficiary' => $beneficiary];
+        if ($representative) {
+            $incoming['Representative'] = $representative;
+        }
+        $matches = [];
+        $selfMatch = $representative ? $this->identityConfidence($beneficiary, $representative) : null;
+        if ($selfMatch) {
+            $matches[] = [
+                'intake_id' => null, 'control_number' => 'Current intake',
+                'matched_person_name' => $beneficiary['name'], 'matched_role' => 'Beneficiary / Representative',
+                'incoming_role' => 'Representative', 'beneficiary_name' => $beneficiary['name'],
+                'representative_name' => $representative['name'], 'date_processed' => $date->format('M d, Y'),
+                'raw_date' => $date->toDateString(), 'assistance_type' => 'Financial Assistance Intake',
+                'transaction_status' => 'Current intake', 'eligible_again_date' => 'N/A',
+                'confidence' => $selfMatch, 'blocking' => $selfMatch === 'confirmed',
+                'reason' => 'The Representative cannot be the exact same person as the Beneficiary. Uncheck "Has Representative" for personal signing.',
+            ];
+        }
+
+        // Include pending, amount-assigned, unclaimed, claimed and archived records.
+        // Archiving is not cancellation. Intakes have no approved/rejected status.
+        $records = BeneficiaryIntake::query()->with('payrollRecord:id,status')
+            ->when($excludeId, fn ($q) => $q->whereKeyNot($excludeId))
+            ->where(function ($q) use ($date, $current) {
+                $cutoff = $date->copy()->subMonths(6)->startOfDay();
+                $q->whereDate('date_processed', '>=', $cutoff)
+                    ->orWhere(fn ($q) => $q->whereNull('date_processed')->whereDate('created_at', '>=', $cutoff));
+                if ($current?->payroll_record_id) {
+                    $q->orWhere('payroll_record_id', $current->payroll_record_id);
+                }
+            })->orderByDesc('id')->get();
+        $eligibility = app(EligibilityChecker::class);
+        foreach ($records as $record) {
+            $previousDate = ($record->date_processed ?? $record->created_at)->copy()->startOfDay();
+            $eligibleAgain = $eligibility->financialEligibleAgainDate($previousDate);
+            // A later intake also conflicts when editing an earlier record.
+            $restricted = $previousDate->lte($date)
+                ? $eligibleAgain->gte($date)
+                : $previousDate->lte($eligibility->financialEligibleAgainDate($date));
+            $previous = ['Beneficiary' => $this->identity($record->getAttributes(), 'beneficiary')];
+            if ($record->has_representative) {
+                $previous['Representative'] = $this->identity($record->getAttributes(), 'rep');
+            }
+            foreach ($incoming as $role => $person) {
+                foreach ($previous as $oldRole => $oldPerson) {
+                    $confidence = $this->identityConfidence($person, $oldPerson);
+                    if (! $confidence) {
+                        continue;
+                    }
+                    $sameBatch = $current?->payroll_record_id
+                        && $current->payroll_record_id === $record->payroll_record_id;
+                    $signatory = $role === ($hasRep ? 'Representative' : 'Beneficiary');
+                    $oldSignatory = $oldRole === ($record->has_representative ? 'Representative' : 'Beneficiary');
+                    $payrollConflict = $sameBatch && $signatory && $oldSignatory;
+                    if (! $restricted && ! $payrollConflict) {
+                        continue;
+                    }
+                    $repeatBeneficiary = $role === 'Beneficiary' && $oldRole === 'Beneficiary' && $restricted;
+                    $blocking = $confidence === 'confirmed' && ($repeatBeneficiary || $payrollConflict);
+                    $reason = $payrollConflict
+                        ? 'The same payroll signatory appears twice in this payroll batch.'
+                        : ($repeatBeneficiary ? 'Repeat beneficiary within the six-month eligibility period.'
+                            : 'Cross-role or repeated representative match. Representation does not establish receipt of assistance; verify the records.');
+                    if ($confidence === 'possible') {
+                        $reason = 'Possible identity match; staff must verify personal information. '.$reason;
+                    }
+                    $matches[] = [
+                        'intake_id' => $record->id, 'control_number' => $record->control_number,
+                        'matched_person_name' => $oldPerson['name'],
+                        'matched_role' => $oldRole.($oldSignatory ? ' / Payroll Signatory' : ''),
+                        'incoming_role' => $role, 'beneficiary_name' => $record->beneficiary_full_name,
+                        'representative_name' => $record->representative_full_name ?? 'None',
+                        'date_processed' => $previousDate->format('M d, Y'), 'raw_date' => $previousDate->toDateString(),
+                        'eligible_again_date' => $repeatBeneficiary ? $eligibleAgain->format('M d, Y') : 'N/A',
+                        'assistance_type' => $record->recommended_assistance_type ?: ($record->service_provided ?: 'Financial Assistance Intake'),
+                        'transaction_status' => $record->step2_status,
+                        'payroll_status' => $record->payrollRecord?->status,
+                        'confidence' => $confidence, 'blocking' => $blocking, 'reason' => $reason,
+                        'record_version' => hash('sha256', json_encode($record->getAttributes())),
+                    ];
+                }
+            }
+        }
+        $blocked = collect($matches)->contains('blocking', true);
+        $review = ! $blocked && count($matches) > 0;
+        $fingerprint = json_encode([$incoming, $excludeId, $date->toDateString(), $matches]);
+
+        return [
+            'is_duplicate' => $blocked, 'requires_verification' => $review, 'matches' => $matches,
+            'warning_message' => $blocked ? 'Duplicate intake detected. '.$matches[array_search(true, array_column($matches, 'blocking'))]['reason']
+                : ($review ? 'Staff verification required. Review the matched records and record your decision before saving.' : null),
+            'review_token' => $review ? hash_hmac('sha256', $fingerprint, config('app.key')) : null,
+        ];
+    }
+
+    private function identity(array $data, string $prefix): array
+    {
+        $identity = [];
+        foreach (['first_name', 'middle_name', 'last_name', 'extension_name'] as $field) {
+            $identity[$field] = preg_replace('/[^a-z0-9]/', '', strtolower(Str::ascii($data[$prefix.'_'.$field] ?? '')));
+        }
+        $birthday = $data[$prefix.'_birthday'] ?? null;
+        $identity['birthday'] = $birthday ? $this->parseDateSafely((string) $birthday) : null;
+        // client_id refers to the beneficiary only when that relationship is explicit.
+        $identity['client_id'] = $prefix === 'beneficiary'
+            && filter_var($data['is_client_beneficiary'] ?? false, FILTER_VALIDATE_BOOLEAN)
+            ? ($data['client_id'] ?? null) : null;
+        $identity['name'] = implode(' ', array_filter(array_map(fn ($field) => trim($data[$prefix.'_'.$field] ?? ''),
+            ['first_name', 'middle_name', 'last_name', 'extension_name'])));
+
+        return $identity;
+    }
+
+    private function identityConfidence(array $a, array $b): ?string
+    {
+        if ($a['client_id'] && $b['client_id'] && (string) $a['client_id'] === (string) $b['client_id']) {
+            return 'confirmed';
+        }
+        foreach (['first_name', 'last_name'] as $field) {
+            if (strlen($a[$field]) < 2 || strlen($b[$field]) < 2) {
+                return null;
+            }
+        }
+        if ($a['birthday'] && $b['birthday'] && $a['birthday'] !== $b['birthday']) {
+            return null;
+        }
+        $exactNames = $a['first_name'] === $b['first_name'] && $a['last_name'] === $b['last_name'];
+        $nearNames = $a['birthday'] && $a['birthday'] === $b['birthday'];
+        foreach (['first_name', 'last_name'] as $field) {
+            $nearNames = $nearNames && ($a[$field] === $b[$field]
+                || (min(strlen($a[$field]), strlen($b[$field])) >= 4 && levenshtein($a[$field], $b[$field]) <= 1));
+        }
+        if (! $exactNames && ! $nearNames) {
+            return null;
+        }
+        $optionalExact = true;
+        foreach (['middle_name', 'extension_name'] as $field) {
+            if ($a[$field] !== $b[$field]) {
+                $optionalExact = false;
+                if ($a[$field] && $b[$field]
+                    && ! ($field === 'middle_name' && (strlen($a[$field]) === 1 || strlen($b[$field]) === 1) && $a[$field][0] === $b[$field][0])) {
+                    return $nearNames ? 'possible' : null;
+                }
+            }
+        }
+
+        return $exactNames && $a['birthday'] && $a['birthday'] === $b['birthday'] && $optionalExact
+            ? 'confirmed' : 'possible';
+    }
+
+    /** Serialize Step 1 check-and-save, including the empty candidate set. */
+    public function synchronizedStepOne(callable $callback): mixed
+    {
+        $db = DB::connection();
+        if ($db->getDriverName() !== 'mysql') {
+            throw new \LogicException('Step 1 submission locking requires the configured MySQL database.');
+        }
+        $lock = 'financial-step1:'.substr(hash('sha256', $db->getDatabaseName()), 0, 32);
+        $acquired = $db->selectOne('SELECT GET_LOCK(?, 10) AS acquired', [$lock]);
+        if ((int) $acquired->acquired !== 1) {
+            throw ValidationException::withMessages([
+                'duplicate_check' => 'Another intake is being saved. Please retry.',
+            ]);
+        }
+        try {
+            return $db->transaction($callback);
+        } finally {
+            $db->selectOne('SELECT RELEASE_LOCK(?) AS released', [$lock]);
+        }
+    }
+
     /**
      * Check if the Beneficiary violates the 6-month financial assistance validity policy.
      *

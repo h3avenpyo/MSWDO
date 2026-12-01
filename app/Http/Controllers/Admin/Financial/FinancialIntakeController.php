@@ -5,13 +5,15 @@ namespace App\Http\Controllers\Admin\Financial;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\SocialCase\StoreBeneficiaryIntakeRequest;
 use App\Http\Requests\SocialCase\UpdateBeneficiaryIntakeRequest;
-use App\Models\SocialCase\BeneficiaryIntake;
 use App\Models\Client;
-use App\Services\SocialCase\EligibilityChecker;
-use App\Services\Financial\FinancialDuplicateChecker;
+use App\Models\SocialCase\BeneficiaryIntake;
+use App\Models\User;
 use App\Services\Financial\FinancialControlNumberService;
-use Illuminate\Http\Request;
+use App\Services\Financial\FinancialDuplicateChecker;
+use App\Services\MswdoActivityLogger;
+use App\Services\SocialCase\EligibilityChecker;
 use Carbon\Carbon;
+use Illuminate\Http\Request;
 
 class FinancialIntakeController extends Controller
 {
@@ -27,11 +29,11 @@ class FinancialIntakeController extends Controller
             $search = trim($request->search);
             $query->where(function ($q) use ($search) {
                 $q->where('control_number', 'like', "%{$search}%")
-                  ->orWhere('beneficiary_first_name', 'like', "%{$search}%")
-                  ->orWhere('beneficiary_last_name', 'like', "%{$search}%")
-                  ->orWhere('beneficiary_middle_name', 'like', "%{$search}%")
-                  ->orWhere('rep_first_name', 'like', "%{$search}%")
-                  ->orWhere('rep_last_name', 'like', "%{$search}%");
+                    ->orWhere('beneficiary_first_name', 'like', "%{$search}%")
+                    ->orWhere('beneficiary_last_name', 'like', "%{$search}%")
+                    ->orWhere('beneficiary_middle_name', 'like', "%{$search}%")
+                    ->orWhere('rep_first_name', 'like', "%{$search}%")
+                    ->orWhere('rep_last_name', 'like', "%{$search}%");
             });
         }
 
@@ -43,9 +45,9 @@ class FinancialIntakeController extends Controller
         // Filter by Beneficiary Category
         if ($request->filled('category') && $request->category !== 'All') {
             $cat = $request->category;
-            $query->where(function($q) use ($cat) {
+            $query->where(function ($q) use ($cat) {
                 $q->where('beneficiary_category', $cat)
-                  ->orWhereJsonContains('beneficiary_categories', $cat);
+                    ->orWhereJsonContains('beneficiary_categories', $cat);
             });
         }
 
@@ -54,10 +56,10 @@ class FinancialIntakeController extends Controller
             $dateInput = trim($request->date);
             $query->where(function ($q) use ($dateInput) {
                 $q->whereDate('date_processed', $dateInput)
-                  ->orWhere(function ($sq) use ($dateInput) {
-                      $sq->whereNull('date_processed')
-                         ->whereDate('created_at', $dateInput);
-                  });
+                    ->orWhere(function ($sq) use ($dateInput) {
+                        $sq->whereNull('date_processed')
+                            ->whereDate('created_at', $dateInput);
+                    });
             });
         }
 
@@ -71,12 +73,12 @@ class FinancialIntakeController extends Controller
                 $query->where(function ($q) use ($year, $monthNum) {
                     $q->where(function ($sq) use ($year, $monthNum) {
                         $sq->whereNotNull('date_processed')
-                           ->whereYear('date_processed', $year)
-                           ->whereMonth('date_processed', $monthNum);
+                            ->whereYear('date_processed', $year)
+                            ->whereMonth('date_processed', $monthNum);
                     })->orWhere(function ($sq) use ($year, $monthNum) {
                         $sq->whereNull('date_processed')
-                           ->whereYear('created_at', $year)
-                           ->whereMonth('created_at', $monthNum);
+                            ->whereYear('created_at', $year)
+                            ->whereMonth('created_at', $monthNum);
                     });
                 });
             }
@@ -94,7 +96,7 @@ class FinancialIntakeController extends Controller
             'Paligawan', 'Pasong Langka', 'Pooc I', 'Pooc II', 'Pulong Bunga', 'Pulong Saging',
             'Puting Kahoy', 'Sabutan', 'San Miguel I', 'San Miguel II', 'San Vicente I',
             'San Vicente II', 'Santol', 'Tartaria', 'Tibig', 'Toledo', 'Tubuan I', 'Tubuan II',
-            'Tubuan III', 'Ulat', 'Yakal'
+            'Tubuan III', 'Ulat', 'Yakal',
         ];
 
         $categories = [
@@ -136,7 +138,7 @@ class FinancialIntakeController extends Controller
             'Paligawan', 'Pasong Langka', 'Pooc I', 'Pooc II', 'Pulong Bunga', 'Pulong Saging',
             'Puting Kahoy', 'Sabutan', 'San Miguel I', 'San Miguel II', 'San Vicente I',
             'San Vicente II', 'Santol', 'Tartaria', 'Tibig', 'Toledo', 'Tubuan I', 'Tubuan II',
-            'Tubuan III', 'Ulat', 'Yakal'
+            'Tubuan III', 'Ulat', 'Yakal',
         ];
 
         $categories = [
@@ -192,6 +194,11 @@ class FinancialIntakeController extends Controller
      */
     public function store(StoreBeneficiaryIntakeRequest $request, EligibilityChecker $checker, FinancialDuplicateChecker $duplicateChecker)
     {
+        return $duplicateChecker->synchronizedStepOne(fn () => $this->storeChecked($request, $checker, $duplicateChecker));
+    }
+
+    private function storeChecked(StoreBeneficiaryIntakeRequest $request, EligibilityChecker $checker, FinancialDuplicateChecker $duplicateChecker)
+    {
         $data = $request->validated();
 
         if (empty($data['assistance_purpose']) || $data['assistance_purpose'] === 'Select Medical Condition / Assistance Purpose') {
@@ -204,12 +211,9 @@ class FinancialIntakeController extends Controller
         $data['date_processed'] = Carbon::today()->toDateString();
 
         // Strict 6-Month Validity Policy Check
-        $duplicateCheck = $duplicateChecker->checkDuplicate($data);
-        if ($duplicateCheck['is_duplicate']) {
-            return redirect()->back()
-                ->withInput()
-                ->with('duplicate_check_error', $duplicateCheck['warning_message'])
-                ->with('duplicate_matches', $duplicateCheck['matches']);
+        $duplicateCheck = $duplicateChecker->checkStepOne($data);
+        if ($response = $this->duplicateDecision($request, $duplicateCheck)) {
+            return $response;
         }
 
         if (! empty($data['beneficiary_birthday'])) {
@@ -235,7 +239,7 @@ class FinancialIntakeController extends Controller
             $data['rep_occupation'] = null;
             $data['rep_monthly_salary'] = null;
             $data['rep_relationship'] = null;
-        } else if (! empty($data['rep_birthday'])) {
+        } elseif (! empty($data['rep_birthday'])) {
             $data['rep_age'] = Carbon::parse($data['rep_birthday'])->age;
         }
 
@@ -246,7 +250,7 @@ class FinancialIntakeController extends Controller
         }
 
         $userId = session('admin_user_id') ?? auth()->id();
-        $data['encoder'] = ($userId && \App\Models\User::where('id', $userId)->exists()) ? $userId : null;
+        $data['encoder'] = ($userId && User::where('id', $userId)->exists()) ? $userId : null;
 
         $data['beneficiary_city'] = $data['beneficiary_city'] ?? 'Silang';
         $data['beneficiary_province'] = $data['beneficiary_province'] ?? 'Cavite';
@@ -264,12 +268,15 @@ class FinancialIntakeController extends Controller
                 ->with('error', 'This client is not eligible to proceed to intake.');
         }
 
-        if (empty($data['control_number'])) {
+        if (empty($data['control_number']) || BeneficiaryIntake::where('control_number', $data['control_number'])->exists()) {
             $data['control_number'] = FinancialControlNumberService::generate();
         }
 
         $data['is_archived'] = false;
         $intake = BeneficiaryIntake::create($data);
+        if ($reason = $request->attributes->get('financial_duplicate_verified')) {
+            $this->auditDuplicate('duplicate_verified', $duplicateCheck, $intake, $reason);
+        }
 
         return redirect()->route('admin.beneficiary-intake.show', $intake)
             ->with('success', 'General Intake Sheet has been successfully saved.');
@@ -298,7 +305,7 @@ class FinancialIntakeController extends Controller
             'Paligawan', 'Pasong Langka', 'Pooc I', 'Pooc II', 'Pulong Bunga', 'Pulong Saging',
             'Puting Kahoy', 'Sabutan', 'San Miguel I', 'San Miguel II', 'San Vicente I',
             'San Vicente II', 'Santol', 'Tartaria', 'Tibig', 'Toledo', 'Tubuan I', 'Tubuan II',
-            'Tubuan III', 'Ulat', 'Yakal'
+            'Tubuan III', 'Ulat', 'Yakal',
         ];
 
         $categories = [
@@ -355,18 +362,24 @@ class FinancialIntakeController extends Controller
      */
     public function update(UpdateBeneficiaryIntakeRequest $request, BeneficiaryIntake $intake, FinancialDuplicateChecker $duplicateChecker)
     {
+        return $duplicateChecker->synchronizedStepOne(function () use ($request, $intake, $duplicateChecker) {
+            $intake = BeneficiaryIntake::whereKey($intake->id)->lockForUpdate()->firstOrFail();
+
+            return $this->updateChecked($request, $intake, $duplicateChecker);
+        });
+    }
+
+    private function updateChecked(UpdateBeneficiaryIntakeRequest $request, BeneficiaryIntake $intake, FinancialDuplicateChecker $duplicateChecker)
+    {
         $data = $request->validated();
 
         // Prevent modification of Date Processed during edit
         unset($data['date_processed']);
 
         // Strict 6-Month Validity Policy Check (exclude current record)
-        $duplicateCheck = $duplicateChecker->checkDuplicate($data, $intake->id);
-        if ($duplicateCheck['is_duplicate']) {
-            return redirect()->back()
-                ->withInput()
-                ->with('duplicate_check_error', $duplicateCheck['warning_message'])
-                ->with('duplicate_matches', $duplicateCheck['matches']);
+        $duplicateCheck = $duplicateChecker->checkStepOne($data, $intake->id);
+        if ($response = $this->duplicateDecision($request, $duplicateCheck, $intake)) {
+            return $response;
         }
 
         if (! empty($data['beneficiary_birthday'])) {
@@ -392,7 +405,7 @@ class FinancialIntakeController extends Controller
             $data['rep_occupation'] = null;
             $data['rep_monthly_salary'] = null;
             $data['rep_relationship'] = null;
-        } else if (! empty($data['rep_birthday'])) {
+        } elseif (! empty($data['rep_birthday'])) {
             $data['rep_age'] = Carbon::parse($data['rep_birthday'])->age;
         }
 
@@ -403,11 +416,14 @@ class FinancialIntakeController extends Controller
         }
 
         $userId = session('admin_user_id') ?? auth()->id();
-        if ($userId && \App\Models\User::where('id', $userId)->exists()) {
+        if ($userId && User::where('id', $userId)->exists()) {
             $data['encoder'] = $userId;
         }
 
         $intake->update($data);
+        if ($reason = $request->attributes->get('financial_duplicate_verified')) {
+            $this->auditDuplicate('duplicate_verified', $duplicateCheck, $intake, $reason);
+        }
 
         return redirect()->route('admin.beneficiary-intake.show', $intake)
             ->with('success', 'General Intake Sheet has been updated successfully.');
@@ -442,22 +458,22 @@ class FinancialIntakeController extends Controller
 
         // Determine target date (defaults to current day / today)
         $rawDate = $request->input('transmittal_date') ?? $request->input('date');
-        $targetDate = !empty($rawDate) 
-            ? Carbon::parse($rawDate) 
+        $targetDate = ! empty($rawDate)
+            ? Carbon::parse($rawDate)
             : Carbon::today();
 
         // 1. Check if specific intake IDs were selected via checkboxes
         if ($request->filled('ids')) {
             $rawIds = $request->input('ids');
             $ids = is_array($rawIds) ? $rawIds : array_filter(explode(',', $rawIds));
-            if (!empty($ids)) {
+            if (! empty($ids)) {
                 $query->whereIn('id', $ids);
             }
         } else {
             // 2. Filter by target date (defaults to current day)
             $query->where(function ($q) use ($targetDate) {
                 $q->whereDate('date_processed', $targetDate)
-                  ->orWhereDate('created_at', $targetDate);
+                    ->orWhereDate('created_at', $targetDate);
             });
 
             // 3. Filter by Barangay if specified
@@ -470,9 +486,9 @@ class FinancialIntakeController extends Controller
                 $search = trim($request->search);
                 $query->where(function ($q) use ($search) {
                     $q->where('control_number', 'like', "%{$search}%")
-                      ->orWhere('beneficiary_first_name', 'like', "%{$search}%")
-                      ->orWhere('beneficiary_last_name', 'like', "%{$search}%")
-                      ->orWhere('beneficiary_middle_name', 'like', "%{$search}%");
+                        ->orWhere('beneficiary_first_name', 'like', "%{$search}%")
+                        ->orWhere('beneficiary_last_name', 'like', "%{$search}%")
+                        ->orWhere('beneficiary_middle_name', 'like', "%{$search}%");
                 });
             }
         }
@@ -499,8 +515,73 @@ class FinancialIntakeController extends Controller
     public function checkDuplicate(Request $request, FinancialDuplicateChecker $duplicateChecker)
     {
         $excludeId = $request->input('exclude_id') ? (int) $request->input('exclude_id') : null;
-        $result = $duplicateChecker->checkDuplicate($request->all(), $excludeId);
+        $request->validate([
+            'exclude_id' => ['nullable', 'integer', 'exists:beneficiary_intakes,id'],
+            'beneficiary_first_name' => ['nullable', 'string', 'max:100'],
+            'beneficiary_last_name' => ['nullable', 'string', 'max:100'],
+            'beneficiary_middle_name' => ['nullable', 'string', 'max:100'],
+            'beneficiary_extension_name' => ['nullable', 'string', 'max:20'],
+            'beneficiary_birthday' => ['nullable', 'string', 'max:30'],
+            'rep_first_name' => ['nullable', 'string', 'max:100'],
+            'rep_last_name' => ['nullable', 'string', 'max:100'],
+            'rep_middle_name' => ['nullable', 'string', 'max:100'],
+            'rep_extension_name' => ['nullable', 'string', 'max:20'],
+            'rep_birthday' => ['nullable', 'string', 'max:30'],
+            'has_representative' => ['nullable', 'boolean'],
+            'client_id' => ['nullable', 'integer', 'exists:clients,id'],
+            'is_client_beneficiary' => ['nullable', 'boolean'],
+        ]);
+        $result = $duplicateChecker->checkStepOne($request->only([
+            'beneficiary_first_name', 'beneficiary_last_name', 'beneficiary_middle_name',
+            'beneficiary_extension_name', 'beneficiary_birthday', 'has_representative',
+            'rep_first_name', 'rep_last_name', 'rep_middle_name', 'rep_extension_name', 'rep_birthday',
+            'client_id', 'is_client_beneficiary',
+        ]), $excludeId);
+
+        if ($result['matches']) {
+            $this->auditDuplicate('duplicate_detected', $result);
+        }
 
         return response()->json($result);
+    }
+
+    private function duplicateDecision(Request $request, array $result, ?BeneficiaryIntake $intake = null)
+    {
+        if (! $result['matches']) {
+            return null;
+        }
+        $this->auditDuplicate('duplicate_detected', $result, $intake);
+        $logger = app(MswdoActivityLogger::class);
+        $token = $request->input('duplicate_review_token');
+        $reason = $request->input('duplicate_review_reason');
+        $verified = ! $result['is_duplicate'] && $result['requires_verification']
+            && is_string($token) && hash_equals($result['review_token'], $token)
+            && is_string($reason) && mb_strlen(trim($reason)) >= 10 && mb_strlen($reason) <= 150
+            && $logger->actor() !== null;
+        if ($verified) {
+            $request->attributes->set('financial_duplicate_verified', trim($reason));
+
+            return null;
+        }
+        $this->auditDuplicate('submission_rejected', $result, $intake);
+
+        return redirect()->back()->withInput()
+            ->with('duplicate_check_error', $result['warning_message'])
+            ->with('duplicate_matches', $result['matches'])
+            ->with('duplicate_is_blocking', $result['is_duplicate'])
+            ->with('duplicate_review_token', $result['review_token']);
+    }
+
+    private function auditDuplicate(string $event, array $result, ?BeneficiaryIntake $intake = null, ?string $reason = null): void
+    {
+        $ids = collect($result['matches'])->pluck('intake_id')->filter()->unique()->implode(',');
+        $description = $event;
+        if ($reason !== null) {
+            $description .= '; staff decision: '.$reason;
+        }
+        $description .= '; matched intake IDs: '.($ids ?: 'same form');
+        app(MswdoActivityLogger::class)->record(
+            $event, 'Financial Assistance', mb_substr($description, 0, 255), $intake
+        );
     }
 }

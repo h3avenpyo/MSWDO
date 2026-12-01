@@ -6,6 +6,7 @@
 
 let duplicateCheckTimer = null;
 let hasActiveDuplicate = false;
+let duplicateCheckVersion = 0;
 let activeDuplicateDetails = null;
 
 function formatAndCalculateAge(inputEl, ageInputId) {
@@ -159,12 +160,20 @@ function hideDuplicateCard() {
     if (tbody) {
         tbody.innerHTML = '';
     }
+    const token = document.getElementById('duplicateReviewToken');
+    if (token) token.value = '';
+    document.getElementById('duplicateReviewFields')?.classList.add('d-none');
 }
 
 /**
  * Trigger debounced automatic 6-month validity duplicate check
  */
 function triggerDuplicateCheck() {
+    duplicateCheckVersion++;
+    const token = document.getElementById('duplicateReviewToken');
+    if (token) token.value = '';
+    const reason = document.getElementById('duplicateReviewReason');
+    if (reason) reason.value = '';
     if (duplicateCheckTimer) {
         clearTimeout(duplicateCheckTimer);
     }
@@ -172,6 +181,7 @@ function triggerDuplicateCheck() {
 }
 
 function performDuplicateCheck() {
+    const version = duplicateCheckVersion;
     const benFirstName = document.querySelector('input[name="beneficiary_first_name"]')?.value || '';
     const benMiddleName = document.querySelector('input[name="beneficiary_middle_name"]')?.value || '';
     const benLastName = document.querySelector('input[name="beneficiary_last_name"]')?.value || '';
@@ -201,6 +211,8 @@ function performDuplicateCheck() {
     }
 
     const payload = {
+        client_id: document.querySelector('[name="client_id"]')?.value || null,
+        is_client_beneficiary: document.querySelector('[name="is_client_beneficiary"]')?.checked ? 1 : 0,
         beneficiary_first_name: benFirstName,
         beneficiary_middle_name: benMiddleName,
         beneficiary_last_name: benLastName,
@@ -227,39 +239,37 @@ function performDuplicateCheck() {
     })
         .then(response => response.json())
         .then(data => {
+            if (version !== duplicateCheckVersion) return;
             const card = document.getElementById('duplicateAlertCard');
             const textEl = document.getElementById('duplicateWarningText');
             const tbody = document.getElementById('duplicateMatchesTableBody');
 
             if (!card || !textEl || !tbody) return;
 
-            if (data.is_duplicate) {
-                hasActiveDuplicate = true;
+            if (data.is_duplicate || data.requires_verification) {
+                hasActiveDuplicate = !!data.is_duplicate;
                 activeDuplicateDetails = data.matches && data.matches.length > 0 ? data.matches[0] : null;
                 textEl.textContent = data.warning_message || 'Beneficiary has already received financial assistance within the last 6 months.';
 
-                let html = '';
-                if (data.matches && data.matches.length > 0) {
-                    data.matches.forEach(match => {
-                        html += `
-                        <tr style="border-bottom: 1px solid #F1F5F9;">
-                            <td class="ps-3 fw-bold" style="color: #b11116;">${match.control_number}</td>
-                            <td class="text-secondary">${match.date_processed}</td>
-                            <td>
-                                <span class="px-2.5 py-0.5 rounded-pill fw-semibold" style="background: #FEF2F2; border: 1px solid #F87171; color: #991B1B; font-size: 0.75rem;">
-                                    ${match.matched_role}
-                                </span>
-                            </td>
-                            <td class="fw-semibold text-dark">${match.beneficiary_name}</td>
-                            <td class="text-secondary">${match.representative_name}</td>
-                            <td class="text-secondary">${match.assistance_type}</td>
-                            <td class="pe-3 text-end fw-bold" style="color: #DC2626;">${match.eligible_again_date}</td>
-                        </tr>
-                    `;
+                tbody.replaceChildren();
+                (data.matches || []).forEach(match => {
+                    const row = document.createElement('tr');
+                    const values = [match.control_number, match.date_processed,
+                        `${match.matched_person_name}\n${match.matched_role}\n${match.confidence} match; incoming ${match.incoming_role}`,
+                        match.beneficiary_name, match.assistance_type, match.transaction_status,
+                        `${match.reason}\nEligible again: ${match.eligible_again_date}`];
+                    values.forEach(value => {
+                        const cell = document.createElement('td');
+                        cell.textContent = value || '';
+                        cell.style.whiteSpace = 'pre-line';
+                        row.appendChild(cell);
                     });
-                }
-                tbody.innerHTML = html;
-
+                    tbody.appendChild(row);
+                });
+                card.dataset.blocking = data.is_duplicate ? '1' : '0';
+                document.getElementById('duplicateReviewFields')?.classList.toggle('d-none', !data.requires_verification);
+                const token = document.getElementById('duplicateReviewToken');
+                if (token) token.value = data.review_token || '';
                 // POP-UP INSTANTLY
                 card.classList.remove('d-none');
             } else {
@@ -469,7 +479,7 @@ document.addEventListener('DOMContentLoaded', function () {
     // Check server-side duplicate error state
     const alertCard = document.getElementById('duplicateAlertCard');
     if (alertCard && !alertCard.classList.contains('d-none')) {
-        hasActiveDuplicate = true;
+        hasActiveDuplicate = alertCard.dataset.blocking === '1';
     }
 
     // Attach listeners for real-time instant pop-up / removal
@@ -484,7 +494,9 @@ document.addEventListener('DOMContentLoaded', function () {
         'rep_last_name',
         'rep_extension_name',
         'rep_birthday',
-        'date_processed'
+        'date_processed',
+        'is_client_beneficiary',
+        'client_id'
     ];
 
     inputsToCheck.forEach(name => {
@@ -688,26 +700,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
             // Strict 6-Month Policy Guard Check
             if (hasActiveDuplicate) {
-                const eligibleDate = activeDuplicateDetails?.eligible_again_date || 'the end of the 6-month validity period';
-                const controlNo = activeDuplicateDetails?.control_number || 'previous intake sheet';
-
                 Swal.fire({
-                    title: 'Application Restricted!',
-                    html: `
-                        <div class="text-start">
-                            <p class="text-danger fw-bold mb-2"><i class="fas fa-ban me-1"></i> 6-Month Validity Policy Restriction</p>
-                            <p class="small text-muted mb-2">The Beneficiary has a previous financial assistance record (<strong>${controlNo}</strong>) within the last 6 months.</p>
-                            <div class="alert alert-danger small mb-0 py-2">
-                                <i class="fas fa-calendar-times me-1"></i> Under MSWDO policy, a Beneficiary cannot receive financial assistance again until <strong>${eligibleDate}</strong>.
-                            </div>
-                        </div>
-                    `,
-                    icon: 'error',
-                    confirmButtonColor: '#b11116',
-                    confirmButtonText: 'I Understand',
-                    customClass: {
-                        popup: 'rounded-4 shadow-lg'
-                    }
+                    title: 'Duplicate Intake Detected',
+                    text: document.getElementById('duplicateWarningText')?.textContent || 'Review the existing record before proceeding.',
+                    icon: 'error', confirmButtonColor: '#b11116'
                 });
                 return;
             }
@@ -737,6 +733,7 @@ document.addEventListener('DOMContentLoaded', function () {
                             input.value = input.value.replace(/,/g, '');
                         }
                     });
+                    formEl.querySelectorAll('button[type=submit]').forEach(button => button.disabled = true);
                     formEl.submit();
                 }
             });
